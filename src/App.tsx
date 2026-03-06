@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Papa from 'papaparse'
 import {
   Area,
@@ -45,7 +45,7 @@ type LogRow = {
   requestQueryString: string
   responseStatusCode: number | null
   requestId: string
-  requestUserAgent: string
+  requestUserAgent: string | null
   level: string
   environment: string
   branch: string
@@ -59,7 +59,7 @@ type LogRow = {
   region: string
   maxMemoryUsed: number | null
   memorySize: number | null
-  message: string
+  message: string | null
   projectId: string
   traceId: string
   sessionId: string
@@ -87,6 +87,25 @@ type Filters = {
   routeQuery: string
 }
 
+type UploadSummary = {
+  id: string
+  filename: string
+  label: string
+  rows: number
+  added: number
+  skipped: number
+  minTs: number | null
+  maxTs: number | null
+}
+
+type ParseProgress = {
+  fileName: string
+  loaded: number
+  total: number
+  index: number
+  count: number
+}
+
 const BOT_SIGNATURES = [
   'bot',
   'crawler',
@@ -109,6 +128,8 @@ const BOT_SIGNATURES = [
 const STATUS_CLASSES = ['2xx', '3xx', '4xx', '5xx', 'none']
 
 const LATENCY_BINS = [0, 25, 50, 100, 200, 400, 800, 1600, 3200]
+
+const MAX_MESSAGE_LENGTH = 2000
 
 const toNumber = (value?: string): number | null => {
   if (!value) return null
@@ -155,6 +176,11 @@ const formatShortTime = (timestampMs: number) => {
 const formatDateTime = (timestampMs: number) => {
   const date = new Date(timestampMs)
   return date.toLocaleString()
+}
+
+const formatDateRange = (minTs: number | null, maxTs: number | null) => {
+  if (minTs === null || maxTs === null) return '—'
+  return `${formatDateTime(minTs)} → ${formatDateTime(maxTs)}`
 }
 
 const classifyUserAgent = (ua: string) => {
@@ -263,6 +289,26 @@ const statusToClass = (status: number | null) => {
   return 'none'
 }
 
+const shouldStoreMessage = (message: string, logCategory: string, level: string) => {
+  if (!message) return null
+  if (
+    logCategory === 'spotify' ||
+    logCategory === 'error' ||
+    level === 'warning' ||
+    level === 'error' ||
+    message.toLowerCase().includes('error')
+  ) {
+    return message.slice(0, MAX_MESSAGE_LENGTH)
+  }
+  return null
+}
+
+const shouldStoreUserAgent = (userAgentType: string, userAgent: string) => {
+  if (!userAgent) return null
+  if (userAgentType === 'browser') return null
+  return userAgent.slice(0, 512)
+}
+
 const parseRow = (raw: Record<string, string>): LogRow | null => {
   if (!raw || Object.keys(raw).length === 0) return null
   const message = raw.message || ''
@@ -273,6 +319,7 @@ const parseRow = (raw: Record<string, string>): LogRow | null => {
   const responseStatusCode = toNumber(raw.responseStatusCode)
   const effectiveStatus = spotify?.status ?? responseStatusCode
   const logCategory = deriveLogCategory(message, raw.level || '', spotify)
+  const userAgentType = classifyUserAgent(raw.requestUserAgent || '')
 
   return {
     timeUtc: raw.TimeUTC || '',
@@ -282,7 +329,7 @@ const parseRow = (raw: Record<string, string>): LogRow | null => {
     requestQueryString: raw.requestQueryString || '',
     responseStatusCode,
     requestId: raw.requestId || '',
-    requestUserAgent: raw.requestUserAgent || '',
+    requestUserAgent: shouldStoreUserAgent(userAgentType, raw.requestUserAgent || ''),
     level: raw.level || '',
     environment: raw.environment || '',
     branch: raw.branch || '',
@@ -296,7 +343,7 @@ const parseRow = (raw: Record<string, string>): LogRow | null => {
     region: raw.region || 'unknown',
     maxMemoryUsed: toNumber(raw.maxMemoryUsed),
     memorySize: toNumber(raw.memorySize),
-    message,
+    message: shouldStoreMessage(message, logCategory, raw.level || ''),
     projectId: raw.projectId || '',
     traceId: raw.traceId || '',
     sessionId: raw.sessionId || '',
@@ -306,11 +353,31 @@ const parseRow = (raw: Record<string, string>): LogRow | null => {
     path,
     route,
     logCategory,
-    userAgentType: classifyUserAgent(raw.requestUserAgent || ''),
+    userAgentType,
     spotify,
     effectiveStatus,
     statusClass: statusToClass(effectiveStatus),
   }
+}
+
+const hashString = (input: string) => {
+  let hash = 2166136261
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0).toString(16)
+}
+
+const buildDedupeKey = (raw: Record<string, string>, parsed: LogRow) => {
+  const parts = [
+    parsed.timestampMs ?? '',
+    raw.requestId || '',
+    raw.requestPath || '',
+    raw.requestMethod || '',
+    raw.message || '',
+  ]
+  return hashString(parts.join('|'))
 }
 
 const uniqueCount = (rows: LogRow[], selector: (row: LogRow) => string) => {
@@ -400,6 +467,29 @@ const buildLatencyBins = (values: number[]) => {
   return buckets
 }
 
+const labelFromFilename = (filename: string) => {
+  const lower = filename.toLowerCase()
+  const candidates = [/(\d{4}-\d{2}-\d{2})/, /(\d{4}_\d{2}_\d{2})/, /(\d{8})/]
+  for (const pattern of candidates) {
+    const match = lower.match(pattern)
+    if (!match) continue
+    const raw = match[1]
+    let normalized = raw.replace(/_/g, '-')
+    if (/^\d{8}$/.test(normalized)) {
+      normalized = `${normalized.slice(0, 4)}-${normalized.slice(4, 6)}-${normalized.slice(6, 8)}`
+    }
+    const date = new Date(`${normalized}T00:00:00`)
+    if (!Number.isNaN(date.getTime())) {
+      return date.toLocaleDateString(undefined, {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      })
+    }
+  }
+  return filename
+}
+
 const PillGroup = ({
   label,
   options,
@@ -452,9 +542,11 @@ const PillGroup = ({
 
 function App() {
   const [rows, setRows] = useState<LogRow[]>([])
-  const [fileName, setFileName] = useState<string>('')
+  const [uploads, setUploads] = useState<UploadSummary[]>([])
   const [isParsing, setIsParsing] = useState(false)
-  const [progress, setProgress] = useState<{ loaded: number; total: number } | null>(null)
+  const [progress, setProgress] = useState<ParseProgress | null>(null)
+  const [error, setError] = useState<string>('')
+  const [autoRange, setAutoRange] = useState(true)
   const [filters, setFilters] = useState<Filters>({
     start: '',
     end: '',
@@ -466,6 +558,8 @@ function App() {
     vercelCache: [],
     routeQuery: '',
   })
+
+  const dedupeRef = useRef<Set<string>>(new Set())
 
   const timeExtent = useMemo(() => {
     if (!rows.length) return null
@@ -481,14 +575,13 @@ function App() {
   }, [rows])
 
   useEffect(() => {
-    if (!timeExtent) return
-    if (filters.start || filters.end) return
+    if (!timeExtent || !autoRange) return
     setFilters((current) => ({
       ...current,
       start: toLocalInput(timeExtent.min),
       end: toLocalInput(timeExtent.max),
     }))
-  }, [timeExtent, filters.start, filters.end])
+  }, [timeExtent, autoRange])
 
   const options = useMemo(() => {
     const categories = new Set<string>()
@@ -646,35 +739,113 @@ function App() {
     return Array.from(map.values()).sort((a, b) => b.count - a.count).slice(0, 8)
   }, [spotifyRows])
 
-  const handleFile = (file: File) => {
-    setIsParsing(true)
-    setFileName(file.name)
-    setProgress({ loaded: 0, total: file.size })
-    const collected: LogRow[] = []
+  const parseFile = (file: File, index: number, count: number) =>
+    new Promise<UploadSummary>((resolve, reject) => {
+      const collected: LogRow[] = []
+      let added = 0
+      let skipped = 0
+      let rowsParsed = 0
+      let minTs: number | null = null
+      let maxTs: number | null = null
 
-    Papa.parse<Record<string, string>>(file, {
-      header: true,
-      skipEmptyLines: true,
-      worker: true,
-      chunk: (results) => {
-        results.data.forEach((raw) => {
-          const parsed = parseRow(raw)
-          if (parsed) collected.push(parsed)
-        })
-        if (results.meta.cursor) {
-          setProgress({ loaded: results.meta.cursor, total: file.size })
-        }
-      },
-      complete: () => {
-        setRows(collected)
-        setIsParsing(false)
-        setProgress(null)
-      },
-      error: () => {
-        setIsParsing(false)
-        setProgress(null)
-      },
+      Papa.parse<Record<string, string>>(file, {
+        header: true,
+        skipEmptyLines: true,
+        worker: true,
+        chunk: (results) => {
+          results.data.forEach((raw) => {
+            rowsParsed += 1
+            const parsed = parseRow(raw)
+            if (!parsed) return
+            const key = buildDedupeKey(raw, parsed)
+            if (dedupeRef.current.has(key)) {
+              skipped += 1
+              return
+            }
+            dedupeRef.current.add(key)
+            collected.push(parsed)
+            added += 1
+            if (parsed.timestampMs !== null) {
+              minTs = minTs === null ? parsed.timestampMs : Math.min(minTs, parsed.timestampMs)
+              maxTs = maxTs === null ? parsed.timestampMs : Math.max(maxTs, parsed.timestampMs)
+            }
+          })
+          if (results.meta.cursor) {
+            setProgress({
+              fileName: file.name,
+              loaded: results.meta.cursor,
+              total: file.size,
+              index,
+              count,
+            })
+          }
+        },
+        complete: () => {
+          setRows((current) => [...current, ...collected])
+          const summary: UploadSummary = {
+            id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            filename: file.name,
+            label: labelFromFilename(file.name),
+            rows: rowsParsed,
+            added,
+            skipped,
+            minTs,
+            maxTs,
+          }
+          resolve(summary)
+        },
+        error: (error) => {
+          reject(error)
+        },
+      })
     })
+
+  const handleFiles = async (files: FileList | File[]) => {
+    const list = Array.from(files)
+    if (!list.length) return
+    setError('')
+    setIsParsing(true)
+
+    for (let i = 0; i < list.length; i += 1) {
+      const file = list[i]
+      try {
+        const summary = await parseFile(file, i + 1, list.length)
+        setUploads((current) => [summary, ...current])
+      } catch (err) {
+        setError(`Failed to parse ${file.name}: ${String(err)}`)
+      }
+    }
+
+    setIsParsing(false)
+    setProgress(null)
+  }
+
+  const resetAll = () => {
+    dedupeRef.current = new Set()
+    setRows([])
+    setUploads([])
+    setAutoRange(true)
+    setFilters({
+      start: '',
+      end: '',
+      categories: [],
+      userAgents: [],
+      methods: [],
+      regions: [],
+      statusClasses: [],
+      vercelCache: [],
+      routeQuery: '',
+    })
+  }
+
+  const applyFullRange = () => {
+    if (!timeExtent) return
+    setAutoRange(true)
+    setFilters((current) => ({
+      ...current,
+      start: toLocalInput(timeExtent.min),
+      end: toLocalInput(timeExtent.max),
+    }))
   }
 
   return (
@@ -684,42 +855,49 @@ function App() {
           <h1 className="hero-title">Flipper Spotify API Traffic Lab</h1>
           <p className="hero-subtitle">
             Import Vercel log exports, then explore request volume, Spotify API health, and cache
-            behavior across time, routes, and regions.
+            behavior across time, routes, and regions. Upload multiple files and we’ll de-duplicate
+            overlapping rows in memory.
           </p>
           <div className="hero-meta">
             <span className="badge">Client-side processing</span>
-            <span className="badge">CSV streaming parse</span>
-            <span className="badge">Spotify-aware metrics</span>
+            <span className="badge">Multi-file support</span>
+            <span className="badge">Deduped in memory</span>
           </div>
         </div>
         <div className="upload-card fade-in">
-          <h2>Load a log export</h2>
+          <h2>Load log exports</h2>
           <div className="upload-actions">
             <label className="upload-button" htmlFor="csv-upload">
-              Choose CSV
+              Choose CSVs
             </label>
             <input
               id="csv-upload"
               type="file"
               accept=".csv,text/csv"
+              multiple
               style={{ display: 'none' }}
               onChange={(event) => {
-                const file = event.target.files?.[0]
-                if (file) handleFile(file)
+                const files = event.target.files
+                if (files?.length) {
+                  handleFiles(files)
+                  event.currentTarget.value = ''
+                }
               }}
             />
-            <span className="upload-note">14MB files parse in seconds locally.</span>
+            <button className="secondary-button" type="button" onClick={resetAll}>
+              Clear data
+            </button>
           </div>
-          {fileName ? (
-            <div className="upload-note">Loaded: {fileName}</div>
-          ) : (
-            <div className="upload-note">No file loaded yet.</div>
-          )}
+          <div className="upload-note">
+            {uploads.length ? `${uploads.length} files loaded` : 'No file loaded yet.'}
+          </div>
           {isParsing && progress ? (
             <div className="upload-note">
-              Parsing… {formatNumber((progress.loaded / progress.total) * 100, 1)}%
+              Parsing {progress.fileName} ({progress.index}/{progress.count})…{' '}
+              {formatNumber((progress.loaded / progress.total) * 100, 1)}%
             </div>
           ) : null}
+          {error ? <div className="upload-note">{error}</div> : null}
         </div>
       </section>
 
@@ -768,11 +946,49 @@ function App() {
         )}
       </section>
 
+      {uploads.length > 0 ? (
+        <section className="panel fade-in">
+          <div className="panel-header">
+            <h2 className="panel-title">Uploads</h2>
+            <span className="mono">{uploads.length} total</span>
+          </div>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Label</th>
+                <th>Filename</th>
+                <th>Rows parsed</th>
+                <th>Added</th>
+                <th>Skipped</th>
+                <th>Time range</th>
+              </tr>
+            </thead>
+            <tbody>
+              {uploads.map((upload) => (
+                <tr key={upload.id}>
+                  <td>{upload.label}</td>
+                  <td>{upload.filename}</td>
+                  <td>{formatNumber(upload.rows)}</td>
+                  <td>{formatNumber(upload.added)}</td>
+                  <td>{formatNumber(upload.skipped)}</td>
+                  <td>{formatDateRange(upload.minTs, upload.maxTs)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      ) : null}
+
       {rows.length > 0 ? (
         <section className="panel fade-in">
           <div className="panel-header">
             <h2 className="panel-title">Filters</h2>
-            <span className="mono">{formatNumber(filteredRows.length)} rows</span>
+            <div className="panel-actions">
+              <span className="mono">{formatNumber(filteredRows.length)} rows</span>
+              <button className="ghost-button" type="button" onClick={applyFullRange}>
+                Use full range
+              </button>
+            </div>
           </div>
           <div className="filter-grid">
             <div className="filter-group">
@@ -781,9 +997,10 @@ function App() {
                 className="filter-input"
                 type="datetime-local"
                 value={filters.start}
-                onChange={(event) =>
+                onChange={(event) => {
+                  setAutoRange(false)
                   setFilters((current) => ({ ...current, start: event.target.value }))
-                }
+                }}
               />
             </div>
             <div className="filter-group">
@@ -792,9 +1009,10 @@ function App() {
                 className="filter-input"
                 type="datetime-local"
                 value={filters.end}
-                onChange={(event) =>
+                onChange={(event) => {
+                  setAutoRange(false)
                   setFilters((current) => ({ ...current, end: event.target.value }))
-                }
+                }}
               />
             </div>
             <div className="filter-group">
