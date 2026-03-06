@@ -1368,8 +1368,8 @@ function App() {
         header: true,
         skipEmptyLines: true,
         worker: true,
-        chunk: (results) => {
-          results.data.forEach((raw) => {
+        chunk: (results: Papa.ParseResult<Record<string, string>>) => {
+          results.data.forEach((raw: Record<string, string>) => {
             rowsParsed += 1
             const parsed = parseRow(raw, uploadId)
             if (!parsed) return
@@ -1410,7 +1410,7 @@ function App() {
           }
           resolve(summary)
         },
-        error: (error) => {
+        error: (error: Error) => {
           reject(error)
         },
       })
@@ -1430,8 +1430,8 @@ function App() {
         header: true,
         skipEmptyLines: true,
         worker: true,
-        chunk: (results) => {
-          results.data.forEach((raw) => {
+        chunk: (results: Papa.ParseResult<Record<string, string>>) => {
+          results.data.forEach((raw: Record<string, string>) => {
             rowsParsed += 1
             const parsed = parseRow(raw, uploadId)
             if (!parsed) return
@@ -1472,7 +1472,7 @@ function App() {
           }
           resolve(summary)
         },
-        error: (error) => {
+        error: (error: Error) => {
           reject(error)
         },
       })
