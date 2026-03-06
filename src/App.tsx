@@ -38,6 +38,7 @@ type SpotifyFields = {
 }
 
 type LogRow = {
+  uploadId: string
   timeUtc: string
   timestampMs: number | null
   requestPath: string
@@ -106,6 +107,30 @@ type ParseProgress = {
   count: number
 }
 
+type TableColumn = {
+  key: string
+  label: string
+  getValue: (row: LogRow) => string | number | null
+  getSortValue?: (row: LogRow) => string | number | null
+}
+
+type FieldSummary = {
+  unique?: number
+  topValues?: Array<{ value: string; count: number }>
+  min?: number
+  max?: number
+  avg?: number
+  count?: number
+}
+
+type FieldDef = {
+  key: string
+  label: string
+  description: string
+  summarize: 'top' | 'numeric' | 'none'
+  getValue: (row: LogRow) => string | number | boolean | null | undefined
+}
+
 const BOT_SIGNATURES = [
   'bot',
   'crawler',
@@ -130,6 +155,8 @@ const STATUS_CLASSES = ['2xx', '3xx', '4xx', '5xx', 'none']
 const LATENCY_BINS = [0, 25, 50, 100, 200, 400, 800, 1600, 3200]
 
 const MAX_MESSAGE_LENGTH = 2000
+
+const TABLE_PAGE_SIZES = [50, 100, 250, 500]
 
 const toNumber = (value?: string): number | null => {
   if (!value) return null
@@ -156,6 +183,13 @@ const formatDuration = (value: number | null) => {
 const formatPercent = (value: number | null) => {
   if (value === null || Number.isNaN(value)) return '—'
   return `${(value * 100).toFixed(1)}%`
+}
+
+const formatValue = (value: unknown) => {
+  if (value === null || value === undefined || value === '') return '—'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') return formatNumber(value)
+  return String(value)
 }
 
 const toLocalInput = (timestampMs: number) => {
@@ -309,7 +343,7 @@ const shouldStoreUserAgent = (userAgentType: string, userAgent: string) => {
   return userAgent.slice(0, 512)
 }
 
-const parseRow = (raw: Record<string, string>): LogRow | null => {
+const parseRow = (raw: Record<string, string>, uploadId: string): LogRow | null => {
   if (!raw || Object.keys(raw).length === 0) return null
   const message = raw.message || ''
   const spotify = parseSpotifyMessage(message)
@@ -322,6 +356,7 @@ const parseRow = (raw: Record<string, string>): LogRow | null => {
   const userAgentType = classifyUserAgent(raw.requestUserAgent || '')
 
   return {
+    uploadId,
     timeUtc: raw.TimeUTC || '',
     timestampMs: toNumber(raw.timestampInMs),
     requestPath: raw.requestPath || '',
@@ -490,6 +525,351 @@ const labelFromFilename = (filename: string) => {
   return filename
 }
 
+const TABLE_COLUMNS: TableColumn[] = [
+  {
+    key: 'time',
+    label: 'Time',
+    getValue: (row) => (row.timestampMs ? formatDateTime(row.timestampMs) : row.timeUtc),
+    getSortValue: (row) => row.timestampMs ?? 0,
+  },
+  {
+    key: 'route',
+    label: 'Route',
+    getValue: (row) => row.route,
+  },
+  {
+    key: 'method',
+    label: 'Method',
+    getValue: (row) => row.requestMethod,
+  },
+  {
+    key: 'status',
+    label: 'Status',
+    getValue: (row) => row.effectiveStatus ?? '',
+    getSortValue: (row) => row.effectiveStatus ?? -1,
+  },
+  {
+    key: 'region',
+    label: 'Region',
+    getValue: (row) => row.region,
+  },
+  {
+    key: 'cache',
+    label: 'Cache',
+    getValue: (row) => row.vercelCache,
+  },
+  {
+    key: 'userAgent',
+    label: 'User Agent',
+    getValue: (row) => row.userAgentType,
+  },
+  {
+    key: 'category',
+    label: 'Category',
+    getValue: (row) => row.logCategory,
+  },
+  {
+    key: 'spotifyStatus',
+    label: 'Spotify Status',
+    getValue: (row) => row.spotify?.status ?? '',
+    getSortValue: (row) => row.spotify?.status ?? -1,
+  },
+  {
+    key: 'spotifyEndpoint',
+    label: 'Spotify Endpoint',
+    getValue: (row) => row.spotify?.endpointGroup || row.spotify?.endpoint || '',
+  },
+  {
+    key: 'path',
+    label: 'Path',
+    getValue: (row) => row.requestPath,
+  },
+]
+
+const RECORD_FIELDS: Array<{ title: string; fields: FieldDef[] }> = [
+  {
+    title: 'Request',
+    fields: [
+      {
+        key: 'timeUtc',
+        label: 'Time UTC',
+        description: 'Original log timestamp in UTC.',
+        summarize: 'none',
+        getValue: (row) => row.timeUtc,
+      },
+      {
+        key: 'timestampMs',
+        label: 'Timestamp (ms)',
+        description: 'Unix epoch milliseconds for the request.',
+        summarize: 'numeric',
+        getValue: (row) => row.timestampMs,
+      },
+      {
+        key: 'route',
+        label: 'Route',
+        description: 'Derived route or function path serving the request.',
+        summarize: 'top',
+        getValue: (row) => row.route,
+      },
+      {
+        key: 'requestPath',
+        label: 'Request path',
+        description: 'Full request URL/path from the log row.',
+        summarize: 'none',
+        getValue: (row) => row.requestPath,
+      },
+      {
+        key: 'requestMethod',
+        label: 'Method',
+        description: 'HTTP method (GET, POST, etc.).',
+        summarize: 'top',
+        getValue: (row) => row.requestMethod,
+      },
+      {
+        key: 'requestQueryString',
+        label: 'Query string',
+        description: 'Raw query string parameters.',
+        summarize: 'none',
+        getValue: (row) => row.requestQueryString,
+      },
+      {
+        key: 'effectiveStatus',
+        label: 'Effective status',
+        description: 'HTTP status after Spotify overrides (if any).',
+        summarize: 'top',
+        getValue: (row) => row.effectiveStatus,
+      },
+      {
+        key: 'statusClass',
+        label: 'Status class',
+        description: 'Status grouped as 2xx/3xx/4xx/5xx.',
+        summarize: 'top',
+        getValue: (row) => row.statusClass,
+      },
+      {
+        key: 'durationMs',
+        label: 'Duration (ms)',
+        description: 'End-to-end request duration in milliseconds.',
+        summarize: 'numeric',
+        getValue: (row) => row.durationMs,
+      },
+      {
+        key: 'region',
+        label: 'Region',
+        description: 'Vercel edge region handling the request.',
+        summarize: 'top',
+        getValue: (row) => row.region,
+      },
+      {
+        key: 'vercelCache',
+        label: 'Vercel cache',
+        description: 'Cache outcome (HIT/MISS/etc.).',
+        summarize: 'top',
+        getValue: (row) => row.vercelCache,
+      },
+      {
+        key: 'userAgentType',
+        label: 'User agent type',
+        description: 'Bot vs browser classification from user agent.',
+        summarize: 'top',
+        getValue: (row) => row.userAgentType,
+      },
+      {
+        key: 'requestUserAgent',
+        label: 'User agent',
+        description: 'Stored only for bots/unknown to save memory.',
+        summarize: 'none',
+        getValue: (row) => row.requestUserAgent,
+      },
+    ],
+  },
+  {
+    title: 'Runtime',
+    fields: [
+      {
+        key: 'requestId',
+        label: 'Request ID',
+        description: 'Vercel request id (high cardinality).',
+        summarize: 'none',
+        getValue: (row) => row.requestId,
+      },
+      {
+        key: 'sessionId',
+        label: 'Session ID',
+        description: 'Session id if emitted by runtime (high cardinality).',
+        summarize: 'none',
+        getValue: (row) => row.sessionId,
+      },
+      {
+        key: 'level',
+        label: 'Level',
+        description: 'Log severity level (info/warning/error).',
+        summarize: 'top',
+        getValue: (row) => row.level,
+      },
+      {
+        key: 'environment',
+        label: 'Environment',
+        description: 'Runtime environment (production, preview, etc.).',
+        summarize: 'top',
+        getValue: (row) => row.environment,
+      },
+      {
+        key: 'branch',
+        label: 'Branch',
+        description: 'Git branch associated with deployment.',
+        summarize: 'top',
+        getValue: (row) => row.branch,
+      },
+      {
+        key: 'type',
+        label: 'Type',
+        description: 'Vercel log type (function, middleware).',
+        summarize: 'top',
+        getValue: (row) => row.type,
+      },
+      {
+        key: 'functionName',
+        label: 'Function',
+        description: 'Serverless function name or route file.',
+        summarize: 'top',
+        getValue: (row) => row.functionName,
+      },
+      {
+        key: 'host',
+        label: 'Host',
+        description: 'Host header from request.',
+        summarize: 'top',
+        getValue: (row) => row.host,
+      },
+      {
+        key: 'deploymentDomain',
+        label: 'Deployment domain',
+        description: 'Primary domain for the deployment.',
+        summarize: 'top',
+        getValue: (row) => row.deploymentDomain,
+      },
+      {
+        key: 'deploymentId',
+        label: 'Deployment ID',
+        description: 'Vercel deployment identifier (high cardinality).',
+        summarize: 'none',
+        getValue: (row) => row.deploymentId,
+      },
+      {
+        key: 'maxMemoryUsed',
+        label: 'Max memory used',
+        description: 'Peak memory usage in MB, when available.',
+        summarize: 'numeric',
+        getValue: (row) => row.maxMemoryUsed,
+      },
+      {
+        key: 'memorySize',
+        label: 'Memory size',
+        description: 'Configured memory size for the function.',
+        summarize: 'numeric',
+        getValue: (row) => row.memorySize,
+      },
+      {
+        key: 'concurrency',
+        label: 'Concurrency',
+        description: 'Concurrent executions on the instance.',
+        summarize: 'numeric',
+        getValue: (row) => row.concurrency,
+      },
+      {
+        key: 'logCategory',
+        label: 'Log category',
+        description: 'Derived category (request, perf, error, spotify).',
+        summarize: 'top',
+        getValue: (row) => row.logCategory,
+      },
+      {
+        key: 'message',
+        label: 'Message',
+        description: 'Stored message (spotify/perf/error only).',
+        summarize: 'none',
+        getValue: (row) => row.message,
+      },
+    ],
+  },
+  {
+    title: 'Spotify',
+    fields: [
+      {
+        key: 'spotifyStatus',
+        label: 'Spotify status',
+        description: 'Status returned from the Spotify API.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.status,
+      },
+      {
+        key: 'spotifyMethod',
+        label: 'Spotify method',
+        description: 'HTTP method used for Spotify API request.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.method,
+      },
+      {
+        key: 'spotifyEndpoint',
+        label: 'Spotify endpoint',
+        description: 'Spotify API endpoint that was called.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.endpointGroup || row.spotify?.endpoint,
+      },
+      {
+        key: 'spotifyPurpose',
+        label: 'Spotify purpose',
+        description: 'Purpose tag from the Spotify log payload.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.purpose,
+      },
+      {
+        key: 'spotifySource',
+        label: 'Spotify source',
+        description: 'Source tag from Spotify payload.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.source,
+      },
+      {
+        key: 'spotifyDuration',
+        label: 'Spotify duration',
+        description: 'Duration for the Spotify API call.',
+        summarize: 'numeric',
+        getValue: (row) => row.spotify?.durationMs,
+      },
+      {
+        key: 'spotifyCache',
+        label: 'Spotify cache',
+        description: 'Cache directive for the Spotify response.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.cache,
+      },
+      {
+        key: 'spotifyRetryAfter',
+        label: 'Retry after',
+        description: 'Retry-After value for rate limits.',
+        summarize: 'top',
+        getValue: (row) => row.spotify?.retryAfter,
+      },
+      {
+        key: 'spotifyAlbumId',
+        label: 'Album ID',
+        description: 'Spotify album id if present.',
+        summarize: 'none',
+        getValue: (row) => row.spotify?.albumId,
+      },
+      {
+        key: 'spotifyAlbumIdsCount',
+        label: 'Album IDs count',
+        description: 'Number of album ids in Spotify request.',
+        summarize: 'numeric',
+        getValue: (row) => row.spotify?.albumIdsCount ?? null,
+      },
+    ],
+  },
+]
+
 const PillGroup = ({
   label,
   options,
@@ -547,6 +927,19 @@ function App() {
   const [progress, setProgress] = useState<ParseProgress | null>(null)
   const [error, setError] = useState<string>('')
   const [autoRange, setAutoRange] = useState(true)
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'table' | 'record'>('dashboard')
+  const [tableUploadId, setTableUploadId] = useState('all')
+  const [tableSearch, setTableSearch] = useState('')
+  const [tableFilters, setTableFilters] = useState<Record<string, string>>({})
+  const [sortConfig, setSortConfig] = useState<{ key: string; direction: 'asc' | 'desc' } | null>(
+    null
+  )
+  const [pageSize, setPageSize] = useState(100)
+  const [page, setPage] = useState(1)
+  const [recordUploadId, setRecordUploadId] = useState('all')
+  const [recordSearch, setRecordSearch] = useState('')
+  const [recordSort, setRecordSort] = useState<'asc' | 'desc'>('desc')
+  const [recordIndex, setRecordIndex] = useState(0)
   const [filters, setFilters] = useState<Filters>({
     start: '',
     end: '',
@@ -739,9 +1132,210 @@ function App() {
     return Array.from(map.values()).sort((a, b) => b.count - a.count).slice(0, 8)
   }, [spotifyRows])
 
+  const columnMap = useMemo(() => new Map(TABLE_COLUMNS.map((col) => [col.key, col])), [])
+
+  const tableFilteredRows = useMemo(() => {
+    const search = tableSearch.trim().toLowerCase()
+    const activeFilters = Object.entries(tableFilters).filter(([, value]) => value.trim())
+
+    return rows.filter((row) => {
+      if (tableUploadId !== 'all' && row.uploadId !== tableUploadId) return false
+
+      if (search) {
+        const haystack = `${row.requestPath} ${row.route} ${row.requestMethod} ${row.region} ${row.logCategory} ${
+          row.spotify?.endpointGroup || ''
+        } ${row.spotify?.endpoint || ''}`.toLowerCase()
+        if (!haystack.includes(search)) return false
+      }
+
+      for (const [key, value] of activeFilters) {
+        const column = columnMap.get(key)
+        if (!column) continue
+        const rawValue = column.getValue(row)
+        const text = rawValue === null || rawValue === undefined ? '' : String(rawValue).toLowerCase()
+        if (!text.includes(value.toLowerCase())) return false
+      }
+
+      return true
+    })
+  }, [rows, tableUploadId, tableSearch, tableFilters, columnMap])
+
+  const sortedTableRows = useMemo(() => {
+    if (!sortConfig) return tableFilteredRows
+    const column = columnMap.get(sortConfig.key)
+    if (!column) return tableFilteredRows
+    const direction = sortConfig.direction === 'asc' ? 1 : -1
+
+    return [...tableFilteredRows].sort((a, b) => {
+      const aValue = column.getSortValue ? column.getSortValue(a) : column.getValue(a)
+      const bValue = column.getSortValue ? column.getSortValue(b) : column.getValue(b)
+
+      if (aValue === null || aValue === undefined) return 1
+      if (bValue === null || bValue === undefined) return -1
+
+      if (typeof aValue === 'number' && typeof bValue === 'number') {
+        return direction * (aValue - bValue)
+      }
+
+      return direction * String(aValue).localeCompare(String(bValue))
+    })
+  }, [tableFilteredRows, sortConfig, columnMap])
+
+  const totalPages = Math.max(1, Math.ceil(sortedTableRows.length / pageSize))
+
+  useEffect(() => {
+    setPage(1)
+  }, [tableUploadId, tableSearch, tableFilters, pageSize])
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages)
+  }, [page, totalPages])
+
+  const pageStart = (page - 1) * pageSize
+  const pageRows = sortedTableRows.slice(pageStart, pageStart + pageSize)
+  const pageEnd = pageStart + pageRows.length
+
+  const toggleSort = (key: string) => {
+    setSortConfig((current) => {
+      if (!current || current.key !== key) return { key, direction: 'asc' }
+      if (current.direction === 'asc') return { key, direction: 'desc' }
+      return null
+    })
+  }
+
+  const sortIndicator = (key: string) => {
+    if (!sortConfig || sortConfig.key !== key) return ''
+    return sortConfig.direction === 'asc' ? '▲' : '▼'
+  }
+
+  const clearTableFilters = () => {
+    setTableSearch('')
+    setTableFilters({})
+    setSortConfig(null)
+    setPage(1)
+  }
+
+  const recordRows = useMemo(() => {
+    const search = recordSearch.trim().toLowerCase()
+    const filtered = rows.filter((row) => {
+      if (recordUploadId !== 'all' && row.uploadId !== recordUploadId) return false
+      if (!search) return true
+      const haystack = `${row.requestPath} ${row.route} ${row.requestMethod} ${row.region} ${row.logCategory} ${
+        row.spotify?.endpointGroup || ''
+      } ${row.spotify?.endpoint || ''}`.toLowerCase()
+      return haystack.includes(search)
+    })
+
+    const sorted = [...filtered].sort((a, b) => {
+      const aValue = a.timestampMs ?? 0
+      const bValue = b.timestampMs ?? 0
+      return recordSort === 'asc' ? aValue - bValue : bValue - aValue
+    })
+
+    return sorted
+  }, [rows, recordUploadId, recordSearch, recordSort])
+
+  const activeRecord = recordRows[recordIndex] ?? null
+
+  const recordFieldStats = useMemo(() => {
+    const stats = new Map<string, FieldSummary & { counts?: Map<string, number>; sum?: number }>()
+    const fieldDefs = RECORD_FIELDS.flatMap((section) => section.fields)
+
+    fieldDefs.forEach((field) => {
+      stats.set(field.key, {})
+    })
+
+    recordRows.forEach((row) => {
+      fieldDefs.forEach((field) => {
+        const value = field.getValue(row)
+        if (value === null || value === undefined || value === '') return
+        const summary = stats.get(field.key)
+        if (!summary) return
+
+        if (field.summarize === 'top') {
+          const key = String(value)
+          if (!summary.counts) summary.counts = new Map()
+          summary.counts.set(key, (summary.counts.get(key) || 0) + 1)
+        } else if (field.summarize === 'numeric') {
+          const num = typeof value === 'number' ? value : Number(value)
+          if (!Number.isFinite(num)) return
+          summary.count = (summary.count || 0) + 1
+          summary.sum = (summary.sum || 0) + num
+          summary.min = summary.min === undefined ? num : Math.min(summary.min, num)
+          summary.max = summary.max === undefined ? num : Math.max(summary.max, num)
+        }
+      })
+    })
+
+    fieldDefs.forEach((field) => {
+      const summary = stats.get(field.key)
+      if (!summary) return
+      if (field.summarize === 'top' && summary.counts) {
+        const entries = Array.from(summary.counts.entries()).sort((a, b) => b[1] - a[1])
+        summary.unique = summary.counts.size
+        summary.topValues = entries.slice(0, 3).map(([value, count]) => ({ value, count }))
+        delete summary.counts
+      }
+      if (field.summarize === 'numeric' && summary.count) {
+        summary.avg = summary.sum ? summary.sum / summary.count : undefined
+        delete summary.sum
+      }
+    })
+
+    return stats
+  }, [recordRows])
+
+  const recordStatusDistribution = useMemo(
+    () => groupCount(recordRows, (row) => row.statusClass),
+    [recordRows]
+  )
+
+  const recordMethodDistribution = useMemo(
+    () => groupCount(recordRows, (row) => row.requestMethod),
+    [recordRows]
+  )
+
+  useEffect(() => {
+    setRecordIndex(0)
+  }, [recordUploadId, recordSearch, recordSort])
+
+  useEffect(() => {
+    if (recordIndex >= recordRows.length) {
+      setRecordIndex(Math.max(0, recordRows.length - 1))
+    }
+  }, [recordIndex, recordRows.length])
+
+  const buildFieldTooltip = (field: FieldDef) => {
+    const summary = recordFieldStats.get(field.key)
+    const lines: string[] = [field.description]
+
+    if (field.summarize === 'top' && summary?.topValues?.length) {
+      lines.push(`Unique values: ${summary.unique ?? summary.topValues.length}`)
+      lines.push(
+        `Top values: ${summary.topValues
+          .map((item) => `${item.value} (${item.count})`)
+          .join(', ')}`
+      )
+    }
+
+    if (field.summarize === 'numeric' && summary?.count) {
+      const min = summary.min ?? null
+      const max = summary.max ?? null
+      const avg = summary.avg ?? null
+      lines.push(`Min/Avg/Max: ${formatNumber(min)} / ${formatNumber(avg, 1)} / ${formatNumber(max)}`)
+    }
+
+    if (field.summarize === 'none') {
+      lines.push('High-cardinality or verbose field; summary omitted.')
+    }
+
+    return lines.join('\n')
+  }
+
   const parseFile = (file: File, index: number, count: number) =>
     new Promise<UploadSummary>((resolve, reject) => {
       const collected: LogRow[] = []
+      const uploadId = `${Date.now()}-${Math.random().toString(16).slice(2)}`
       let added = 0
       let skipped = 0
       let rowsParsed = 0
@@ -755,7 +1349,7 @@ function App() {
         chunk: (results) => {
           results.data.forEach((raw) => {
             rowsParsed += 1
-            const parsed = parseRow(raw)
+            const parsed = parseRow(raw, uploadId)
             if (!parsed) return
             const key = buildDedupeKey(raw, parsed)
             if (dedupeRef.current.has(key)) {
@@ -783,7 +1377,7 @@ function App() {
         complete: () => {
           setRows((current) => [...current, ...collected])
           const summary: UploadSummary = {
-            id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            id: uploadId,
             filename: file.name,
             label: labelFromFilename(file.name),
             rows: rowsParsed,
@@ -836,6 +1430,11 @@ function App() {
       vercelCache: [],
       routeQuery: '',
     })
+    clearTableFilters()
+    setTableUploadId('all')
+    setRecordUploadId('all')
+    setRecordSearch('')
+    setRecordIndex(0)
   }
 
   const applyFullRange = () => {
@@ -847,6 +1446,16 @@ function App() {
       end: toLocalInput(timeExtent.max),
     }))
   }
+
+  const recordUploadLabel = useMemo(() => {
+    if (recordUploadId === 'all') return 'All uploads'
+    return uploads.find((upload) => upload.id === recordUploadId)?.label || 'Selected upload'
+  }, [recordUploadId, uploads])
+
+  const recordJson = useMemo(() => {
+    if (!activeRecord) return ''
+    return JSON.stringify({ ...activeRecord, spotify: activeRecord.spotify ?? null }, null, 2)
+  }, [activeRecord])
 
   return (
     <div className="app">
@@ -901,370 +1510,747 @@ function App() {
         </div>
       </section>
 
-      <section className="panel fade-in">
-        <div className="panel-header">
-          <h2 className="panel-title">Snapshot</h2>
-          <span className="mono">{formatNumber(summary.total)} rows</span>
-        </div>
-        {rows.length === 0 ? (
-          <div className="notice">Upload a CSV to populate the dashboard.</div>
-        ) : (
-          <div className="stats-grid">
-            <div className="stat-card">
-              <span className="stat-label">Spotify events</span>
-              <span className="stat-value">{formatNumber(summary.spotifyCount)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Unique request IDs</span>
-              <span className="stat-value">{formatNumber(summary.uniqueRequests)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Unique sessions</span>
-              <span className="stat-value">{formatNumber(summary.uniqueSessions)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Error rate</span>
-              <span className="stat-value">{formatPercent(summary.errorRate)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Avg request duration</span>
-              <span className="stat-value">{formatDuration(summary.avgDuration)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">P95 request duration</span>
-              <span className="stat-value">{formatDuration(summary.p95Duration)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Avg Spotify duration</span>
-              <span className="stat-value">{formatDuration(summary.avgSpotifyDuration)}</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">P95 Spotify duration</span>
-              <span className="stat-value">{formatDuration(summary.p95SpotifyDuration)}</span>
-            </div>
-          </div>
-        )}
-      </section>
+      <div className="tab-bar">
+        <button
+          type="button"
+          className={`tab-button ${activeTab === 'dashboard' ? 'active' : ''}`}
+          onClick={() => setActiveTab('dashboard')}
+        >
+          Dashboard
+        </button>
+        <button
+          type="button"
+          className={`tab-button ${activeTab === 'table' ? 'active' : ''}`}
+          onClick={() => setActiveTab('table')}
+        >
+          Table view
+        </button>
+        <button
+          type="button"
+          className={`tab-button ${activeTab === 'record' ? 'active' : ''}`}
+          onClick={() => setActiveTab('record')}
+        >
+          Record view
+        </button>
+      </div>
 
-      {uploads.length > 0 ? (
-        <section className="panel fade-in">
-          <div className="panel-header">
-            <h2 className="panel-title">Uploads</h2>
-            <span className="mono">{uploads.length} total</span>
-          </div>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Label</th>
-                <th>Filename</th>
-                <th>Rows parsed</th>
-                <th>Added</th>
-                <th>Skipped</th>
-                <th>Time range</th>
-              </tr>
-            </thead>
-            <tbody>
-              {uploads.map((upload) => (
-                <tr key={upload.id}>
-                  <td>{upload.label}</td>
-                  <td>{upload.filename}</td>
-                  <td>{formatNumber(upload.rows)}</td>
-                  <td>{formatNumber(upload.added)}</td>
-                  <td>{formatNumber(upload.skipped)}</td>
-                  <td>{formatDateRange(upload.minTs, upload.maxTs)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      ) : null}
+      {activeTab === 'dashboard' ? (
+        <>
+          <section className="panel fade-in">
+            <div className="panel-header">
+              <h2 className="panel-title">Snapshot</h2>
+              <span className="mono">{formatNumber(summary.total)} rows</span>
+            </div>
+            {rows.length === 0 ? (
+              <div className="notice">Upload a CSV to populate the dashboard.</div>
+            ) : (
+              <div className="stats-grid">
+                <div className="stat-card">
+                  <span className="stat-label">Spotify events</span>
+                  <span className="stat-value">{formatNumber(summary.spotifyCount)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Unique request IDs</span>
+                  <span className="stat-value">{formatNumber(summary.uniqueRequests)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Unique sessions</span>
+                  <span className="stat-value">{formatNumber(summary.uniqueSessions)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Error rate</span>
+                  <span className="stat-value">{formatPercent(summary.errorRate)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Avg request duration</span>
+                  <span className="stat-value">{formatDuration(summary.avgDuration)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">P95 request duration</span>
+                  <span className="stat-value">{formatDuration(summary.p95Duration)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Avg Spotify duration</span>
+                  <span className="stat-value">{formatDuration(summary.avgSpotifyDuration)}</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">P95 Spotify duration</span>
+                  <span className="stat-value">{formatDuration(summary.p95SpotifyDuration)}</span>
+                </div>
+              </div>
+            )}
+          </section>
 
-      {rows.length > 0 ? (
-        <section className="panel fade-in">
-          <div className="panel-header">
-            <h2 className="panel-title">Filters</h2>
-            <div className="panel-actions">
-              <span className="mono">{formatNumber(filteredRows.length)} rows</span>
-              <button className="ghost-button" type="button" onClick={applyFullRange}>
-                Use full range
-              </button>
-            </div>
-          </div>
-          <div className="filter-grid">
-            <div className="filter-group">
-              <label>Start</label>
-              <input
-                className="filter-input"
-                type="datetime-local"
-                value={filters.start}
-                onChange={(event) => {
-                  setAutoRange(false)
-                  setFilters((current) => ({ ...current, start: event.target.value }))
-                }}
-              />
-            </div>
-            <div className="filter-group">
-              <label>End</label>
-              <input
-                className="filter-input"
-                type="datetime-local"
-                value={filters.end}
-                onChange={(event) => {
-                  setAutoRange(false)
-                  setFilters((current) => ({ ...current, end: event.target.value }))
-                }}
-              />
-            </div>
-            <div className="filter-group">
-              <label>Route, endpoint, or path contains</label>
-              <input
-                className="filter-input"
-                type="text"
-                value={filters.routeQuery}
-                placeholder="album, /artist, /v1/search"
-                onChange={(event) =>
-                  setFilters((current) => ({ ...current, routeQuery: event.target.value }))
-                }
-              />
-            </div>
-          </div>
-          <div className="filter-grid" style={{ marginTop: 16 }}>
-            <PillGroup
-              label="Log category"
-              options={options.categories}
-              selected={filters.categories}
-              onChange={(next) => setFilters((current) => ({ ...current, categories: next }))}
-            />
-            <PillGroup
-              label="User agent"
-              options={options.userAgents}
-              selected={filters.userAgents}
-              onChange={(next) => setFilters((current) => ({ ...current, userAgents: next }))}
-            />
-            <PillGroup
-              label="Method"
-              options={options.methods}
-              selected={filters.methods}
-              onChange={(next) => setFilters((current) => ({ ...current, methods: next }))}
-            />
-            <PillGroup
-              label="Region"
-              options={options.regions}
-              selected={filters.regions}
-              onChange={(next) => setFilters((current) => ({ ...current, regions: next }))}
-            />
-            <PillGroup
-              label="Vercel cache"
-              options={options.vercelCache}
-              selected={filters.vercelCache}
-              onChange={(next) => setFilters((current) => ({ ...current, vercelCache: next }))}
-            />
-            <PillGroup
-              label="Status class"
-              options={STATUS_CLASSES}
-              selected={filters.statusClasses}
-              onChange={(next) => setFilters((current) => ({ ...current, statusClasses: next }))}
-            />
-          </div>
-        </section>
-      ) : null}
-
-      {rows.length > 0 ? (
-        <section className="charts-grid fade-in">
-          <div className="chart-card">
-            <p className="chart-title">Traffic over time</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <LineChart data={timeSeries}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="time" tickFormatter={formatShortTime} />
-                  <YAxis />
-                  <Tooltip labelFormatter={(value) => formatDateTime(Number(value))} />
-                  <Legend />
-                  <Line type="monotone" dataKey="total" stroke="#1f6f8b" strokeWidth={2} />
-                  <Line type="monotone" dataKey="spotify" stroke="#f3a712" strokeWidth={2} />
-                  <Line type="monotone" dataKey="errors" stroke="#c84b31" strokeWidth={2} />
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Status class mix</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <AreaChart data={statusDistribution}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Area type="monotone" dataKey="value" stroke="#1f6f8b" fill="#b7d8e2" />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Top routes</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={routeDistribution} layout="vertical" margin={{ left: 24 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis type="number" />
-                  <YAxis type="category" dataKey="key" width={120} />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#1f6f8b" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">User agents</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <PieChart>
-                  <Pie data={userAgentDistribution} dataKey="value" nameKey="key" innerRadius={40} outerRadius={90} fill="#1f6f8b" />
-                  <Tooltip />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Regions</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={regionDistribution}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#2b9348" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Vercel cache</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={cacheDistribution}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#f3a712" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Spotify status codes</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={spotifyStatusDistribution}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#c84b31" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Spotify endpoint groups</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={spotifyEndpointDistribution} layout="vertical" margin={{ left: 24 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis type="number" />
-                  <YAxis type="category" dataKey="key" width={140} />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#1f6f8b" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Spotify purpose</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={spotifyPurposeDistribution}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#1f6f8b" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Request latency (ms)</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={latencyBins}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#1f6f8b" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="chart-card">
-            <p className="chart-title">Spotify latency (ms)</p>
-            <div className="chart-wrap">
-              <ResponsiveContainer>
-                <BarChart data={spotifyLatencyBins}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
-                  <XAxis dataKey="key" />
-                  <YAxis />
-                  <Tooltip />
-                  <Bar dataKey="value" fill="#f3a712" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-        </section>
-      ) : null}
-
-      {rows.length > 0 ? (
-        <section className="panel fade-in">
-          <div className="panel-header">
-            <h2 className="panel-title">Top Spotify error endpoints</h2>
-            <span className="mono">{formatNumber(topSpotifyErrors.length)} groups</span>
-          </div>
-          {topSpotifyErrors.length === 0 ? (
-            <div className="notice">No Spotify errors in the current filters.</div>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Endpoint</th>
-                  <th>Status</th>
-                  <th>Count</th>
-                </tr>
-              </thead>
-              <tbody>
-                {topSpotifyErrors.map((row) => (
-                  <tr key={`${row.endpoint}-${row.status}`}>
-                    <td>{row.endpoint}</td>
-                    <td>{row.status}</td>
-                    <td>{formatNumber(row.count)}</td>
+          {uploads.length > 0 ? (
+            <section className="panel fade-in">
+              <div className="panel-header">
+                <h2 className="panel-title">Uploads</h2>
+                <span className="mono">{uploads.length} total</span>
+              </div>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Label</th>
+                    <th>Filename</th>
+                    <th>Rows parsed</th>
+                    <th>Added</th>
+                    <th>Skipped</th>
+                    <th>Time range</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {uploads.map((upload) => (
+                    <tr key={upload.id}>
+                      <td>{upload.label}</td>
+                      <td>{upload.filename}</td>
+                      <td>{formatNumber(upload.rows)}</td>
+                      <td>{formatNumber(upload.added)}</td>
+                      <td>{formatNumber(upload.skipped)}</td>
+                      <td>{formatDateRange(upload.minTs, upload.maxTs)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          ) : null}
+
+          {rows.length > 0 ? (
+            <section className="panel fade-in">
+              <div className="panel-header">
+                <h2 className="panel-title">Filters</h2>
+                <div className="panel-actions">
+                  <span className="mono">{formatNumber(filteredRows.length)} rows</span>
+                  <button className="ghost-button" type="button" onClick={applyFullRange}>
+                    Use full range
+                  </button>
+                </div>
+              </div>
+              <div className="filter-grid">
+                <div className="filter-group">
+                  <label>Start</label>
+                  <input
+                    className="filter-input"
+                    type="datetime-local"
+                    value={filters.start}
+                    onChange={(event) => {
+                      setAutoRange(false)
+                      setFilters((current) => ({ ...current, start: event.target.value }))
+                    }}
+                  />
+                </div>
+                <div className="filter-group">
+                  <label>End</label>
+                  <input
+                    className="filter-input"
+                    type="datetime-local"
+                    value={filters.end}
+                    onChange={(event) => {
+                      setAutoRange(false)
+                      setFilters((current) => ({ ...current, end: event.target.value }))
+                    }}
+                  />
+                </div>
+                <div className="filter-group">
+                  <label>Route, endpoint, or path contains</label>
+                  <input
+                    className="filter-input"
+                    type="text"
+                    value={filters.routeQuery}
+                    placeholder="album, /artist, /v1/search"
+                    onChange={(event) =>
+                      setFilters((current) => ({ ...current, routeQuery: event.target.value }))
+                    }
+                  />
+                </div>
+              </div>
+              <div className="filter-grid" style={{ marginTop: 16 }}>
+                <PillGroup
+                  label="Log category"
+                  options={options.categories}
+                  selected={filters.categories}
+                  onChange={(next) => setFilters((current) => ({ ...current, categories: next }))}
+                />
+                <PillGroup
+                  label="User agent"
+                  options={options.userAgents}
+                  selected={filters.userAgents}
+                  onChange={(next) => setFilters((current) => ({ ...current, userAgents: next }))}
+                />
+                <PillGroup
+                  label="Method"
+                  options={options.methods}
+                  selected={filters.methods}
+                  onChange={(next) => setFilters((current) => ({ ...current, methods: next }))}
+                />
+                <PillGroup
+                  label="Region"
+                  options={options.regions}
+                  selected={filters.regions}
+                  onChange={(next) => setFilters((current) => ({ ...current, regions: next }))}
+                />
+                <PillGroup
+                  label="Vercel cache"
+                  options={options.vercelCache}
+                  selected={filters.vercelCache}
+                  onChange={(next) => setFilters((current) => ({ ...current, vercelCache: next }))}
+                />
+                <PillGroup
+                  label="Status class"
+                  options={STATUS_CLASSES}
+                  selected={filters.statusClasses}
+                  onChange={(next) => setFilters((current) => ({ ...current, statusClasses: next }))}
+                />
+              </div>
+            </section>
+          ) : null}
+
+          {rows.length > 0 ? (
+            <section className="charts-grid fade-in">
+              <div className="chart-card">
+                <p className="chart-title">Traffic over time</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <LineChart data={timeSeries}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="time" tickFormatter={formatShortTime} />
+                      <YAxis />
+                      <Tooltip labelFormatter={(value) => formatDateTime(Number(value))} />
+                      <Legend />
+                      <Line type="monotone" dataKey="total" stroke="#1f6f8b" strokeWidth={2} />
+                      <Line type="monotone" dataKey="spotify" stroke="#f3a712" strokeWidth={2} />
+                      <Line type="monotone" dataKey="errors" stroke="#c84b31" strokeWidth={2} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Status class mix</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <AreaChart data={statusDistribution}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Area type="monotone" dataKey="value" stroke="#1f6f8b" fill="#b7d8e2" />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Top routes</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={routeDistribution} layout="vertical" margin={{ left: 24 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis type="number" />
+                      <YAxis type="category" dataKey="key" width={120} />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#1f6f8b" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">User agents</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <PieChart>
+                      <Pie
+                        data={userAgentDistribution}
+                        dataKey="value"
+                        nameKey="key"
+                        innerRadius={40}
+                        outerRadius={90}
+                        fill="#1f6f8b"
+                      />
+                      <Tooltip />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Regions</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={regionDistribution}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#2b9348" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Vercel cache</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={cacheDistribution}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#f3a712" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Spotify status codes</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={spotifyStatusDistribution}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#c84b31" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Spotify endpoint groups</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={spotifyEndpointDistribution} layout="vertical" margin={{ left: 24 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis type="number" />
+                      <YAxis type="category" dataKey="key" width={140} />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#1f6f8b" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Spotify purpose</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={spotifyPurposeDistribution}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#1f6f8b" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Request latency (ms)</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={latencyBins}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#1f6f8b" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="chart-card">
+                <p className="chart-title">Spotify latency (ms)</p>
+                <div className="chart-wrap">
+                  <ResponsiveContainer>
+                    <BarChart data={spotifyLatencyBins}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                      <XAxis dataKey="key" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#f3a712" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {rows.length > 0 ? (
+            <section className="panel fade-in">
+              <div className="panel-header">
+                <h2 className="panel-title">Top Spotify error endpoints</h2>
+                <span className="mono">{formatNumber(topSpotifyErrors.length)} groups</span>
+              </div>
+              {topSpotifyErrors.length === 0 ? (
+                <div className="notice">No Spotify errors in the current filters.</div>
+              ) : (
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Endpoint</th>
+                      <th>Status</th>
+                      <th>Count</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topSpotifyErrors.map((row) => (
+                      <tr key={`${row.endpoint}-${row.status}`}>
+                        <td>{row.endpoint}</td>
+                        <td>{row.status}</td>
+                        <td>{formatNumber(row.count)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+          ) : null}
+        </>
+      ) : null}
+
+      {activeTab === 'table' ? (
+        <section className="panel table-panel fade-in">
+          <div className="panel-header">
+            <h2 className="panel-title">Log table</h2>
+            <span className="mono">{formatNumber(tableFilteredRows.length)} rows</span>
+          </div>
+
+          {rows.length === 0 ? (
+            <div className="notice">Upload a CSV to view table rows.</div>
+          ) : (
+            <>
+              <div className="table-controls">
+                <div className="table-control">
+                  <label>Upload</label>
+                  <select
+                    className="filter-input"
+                    value={tableUploadId}
+                    onChange={(event) => setTableUploadId(event.target.value)}
+                  >
+                    <option value="all">All uploads</option>
+                    {uploads.map((upload) => (
+                      <option key={upload.id} value={upload.id}>
+                        {upload.label} — {upload.filename}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="table-control">
+                  <label>Search</label>
+                  <input
+                    className="filter-input"
+                    type="text"
+                    value={tableSearch}
+                    placeholder="route, endpoint, region, cache"
+                    onChange={(event) => setTableSearch(event.target.value)}
+                  />
+                </div>
+                <div className="table-control">
+                  <label>Rows per page</label>
+                  <select
+                    className="filter-input"
+                    value={pageSize}
+                    onChange={(event) => setPageSize(Number(event.target.value))}
+                  >
+                    {TABLE_PAGE_SIZES.map((size) => (
+                      <option key={size} value={size}>
+                        {size}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button className="ghost-button" type="button" onClick={clearTableFilters}>
+                  Clear filters
+                </button>
+              </div>
+
+              <div className="table-scroll">
+                <table className="table table-compact">
+                  <thead>
+                    <tr>
+                      {TABLE_COLUMNS.map((column) => (
+                        <th key={column.key}>
+                          <button
+                            className="sort-button"
+                            type="button"
+                            onClick={() => toggleSort(column.key)}
+                          >
+                            <span>{column.label}</span>
+                            <span className="sort-indicator">{sortIndicator(column.key)}</span>
+                          </button>
+                        </th>
+                      ))}
+                    </tr>
+                    <tr>
+                      {TABLE_COLUMNS.map((column) => (
+                        <th key={`${column.key}-filter`}>
+                          <input
+                            className="table-filter"
+                            type="text"
+                            value={tableFilters[column.key] || ''}
+                            placeholder="Filter"
+                            onChange={(event) =>
+                              setTableFilters((current) => ({
+                                ...current,
+                                [column.key]: event.target.value,
+                              }))
+                            }
+                          />
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pageRows.map((row, index) => (
+                      <tr key={`${row.requestId}-${row.timestampMs}-${index}`}>
+                        {TABLE_COLUMNS.map((column) => (
+                          <td key={`${row.requestId}-${column.key}-${index}`}>
+                            {column.getValue(row)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="table-footer">
+                <span className="mono">
+                  Showing {formatNumber(pageStart + 1)}–{formatNumber(pageEnd)} of{' '}
+                  {formatNumber(sortedTableRows.length)}
+                </span>
+                <div className="pagination">
+                  <button
+                    className="ghost-button"
+                    type="button"
+                    onClick={() => setPage(1)}
+                    disabled={page === 1}
+                  >
+                    First
+                  </button>
+                  <button
+                    className="ghost-button"
+                    type="button"
+                    onClick={() => setPage(Math.max(1, page - 1))}
+                    disabled={page === 1}
+                  >
+                    Prev
+                  </button>
+                  <span className="mono">
+                    Page {page} / {totalPages}
+                  </span>
+                  <button
+                    className="ghost-button"
+                    type="button"
+                    onClick={() => setPage(Math.min(totalPages, page + 1))}
+                    disabled={page >= totalPages}
+                  >
+                    Next
+                  </button>
+                  <button
+                    className="ghost-button"
+                    type="button"
+                    onClick={() => setPage(totalPages)}
+                    disabled={page >= totalPages}
+                  >
+                    Last
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+      ) : null}
+
+      {activeTab === 'record' ? (
+        <section className="panel record-panel fade-in">
+          <div className="panel-header">
+            <h2 className="panel-title">Record viewer</h2>
+            <span className="mono">{recordUploadLabel}</span>
+          </div>
+
+          {rows.length === 0 ? (
+            <div className="notice">Upload a CSV to explore records.</div>
+          ) : (
+            <>
+              <div className="record-controls">
+                <div className="record-control">
+                  <label>Upload</label>
+                  <select
+                    className="filter-input"
+                    value={recordUploadId}
+                    onChange={(event) => setRecordUploadId(event.target.value)}
+                  >
+                    <option value="all">All uploads</option>
+                    {uploads.map((upload) => (
+                      <option key={upload.id} value={upload.id}>
+                        {upload.label} — {upload.filename}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="record-control">
+                  <label>Search</label>
+                  <input
+                    className="filter-input"
+                    type="text"
+                    value={recordSearch}
+                    placeholder="route, endpoint, region"
+                    onChange={(event) => setRecordSearch(event.target.value)}
+                  />
+                </div>
+                <div className="record-control">
+                  <label>Sort order</label>
+                  <select
+                    className="filter-input"
+                    value={recordSort}
+                    onChange={(event) => setRecordSort(event.target.value as 'asc' | 'desc')}
+                  >
+                    <option value="desc">Newest first</option>
+                    <option value="asc">Oldest first</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="record-nav">
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => setRecordIndex(0)}
+                  disabled={recordIndex === 0}
+                >
+                  First
+                </button>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => setRecordIndex((value) => Math.max(0, value - 1))}
+                  disabled={recordIndex === 0}
+                >
+                  Prev
+                </button>
+                <span className="mono">
+                  Record {recordIndex + 1} of {formatNumber(recordRows.length)}
+                </span>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => setRecordIndex((value) => Math.min(recordRows.length - 1, value + 1))}
+                  disabled={recordIndex >= recordRows.length - 1}
+                >
+                  Next
+                </button>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => setRecordIndex(Math.max(0, recordRows.length - 1))}
+                  disabled={recordIndex >= recordRows.length - 1}
+                >
+                  Last
+                </button>
+                <div className="record-jump">
+                  <label>Jump to</label>
+                  <input
+                    className="filter-input"
+                    type="number"
+                    min={1}
+                    max={recordRows.length}
+                    value={recordRows.length ? recordIndex + 1 : 0}
+                    onChange={(event) => {
+                      const next = Number(event.target.value)
+                      if (!Number.isFinite(next)) return
+                      setRecordIndex(Math.min(Math.max(next - 1, 0), recordRows.length - 1))
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="record-grid">
+                <div className="record-main">
+                  {activeRecord ? (
+                    RECORD_FIELDS.map((section) => (
+                      <div key={section.title} className="record-section">
+                        <h3>{section.title}</h3>
+                        <div className="record-fields">
+                          {section.fields.map((field) => {
+                            const value = field.getValue(activeRecord)
+                            const summary = recordFieldStats.get(field.key)
+                            const summaryText =
+                              field.summarize === 'top' && summary?.topValues?.length
+                                ? `Top: ${summary.topValues
+                                    .map((item) => `${item.value} (${item.count})`)
+                                    .join(', ')}`
+                                : field.summarize === 'numeric' && summary?.count
+                                  ? `Avg ${formatNumber(summary.avg ?? null, 1)} · Min ${formatNumber(
+                                      summary.min ?? null
+                                    )} · Max ${formatNumber(summary.max ?? null)}`
+                                  : '—'
+
+                            return (
+                              <div key={field.key} className="record-field">
+                                <span className="field-label" data-tooltip={buildFieldTooltip(field)}>
+                                  {field.label}
+                                </span>
+                                <span className="field-value mono">{formatValue(value)}</span>
+                                <span className="field-meta">{summaryText}</span>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="notice">No record matches the current filters.</div>
+                  )}
+                </div>
+                <div className="record-side">
+                  <div className="record-card">
+                    <h3>Record JSON</h3>
+                    <pre className="record-json">{recordJson}</pre>
+                  </div>
+                  <div className="record-card">
+                    <h3>Context charts</h3>
+                    <div className="record-chart">
+                      <p className="chart-title">Status classes</p>
+                      <div className="chart-wrap">
+                        <ResponsiveContainer>
+                          <BarChart data={recordStatusDistribution}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="rgba(18,41,56,0.12)" />
+                            <XAxis dataKey="key" />
+                            <YAxis />
+                            <Tooltip />
+                            <Bar dataKey="value" fill="#1f6f8b" />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                    <div className="record-chart">
+                      <p className="chart-title">Methods</p>
+                      <div className="chart-wrap">
+                        <ResponsiveContainer>
+                          <PieChart>
+                            <Pie
+                              data={recordMethodDistribution}
+                              dataKey="value"
+                              nameKey="key"
+                              innerRadius={40}
+                              outerRadius={80}
+                              fill="#f3a712"
+                            />
+                            <Tooltip />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
           )}
         </section>
       ) : null}
