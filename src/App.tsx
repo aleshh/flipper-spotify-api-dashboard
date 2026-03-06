@@ -102,7 +102,7 @@ type UploadSummary = {
 type ParseProgress = {
   fileName: string
   loaded: number
-  total: number
+  total: number | null
   index: number
   count: number
 }
@@ -157,6 +157,16 @@ const LATENCY_BINS = [0, 25, 50, 100, 200, 400, 800, 1600, 3200]
 const MAX_MESSAGE_LENGTH = 2000
 
 const TABLE_PAGE_SIZES = [50, 100, 250, 500]
+
+const AUTO_IMPORT_FILES = Object.entries(
+  import.meta.glob('/imports/*.csv', { eager: true, as: 'url' })
+) as Array<[string, string]>
+
+const AUTO_IMPORT_LIST = AUTO_IMPORT_FILES.map(([filePath, url]) => ({
+  filePath,
+  url,
+  name: filePath.split('/').pop() ?? filePath,
+}))
 
 const toNumber = (value?: string): number | null => {
   if (!value) return null
@@ -953,6 +963,7 @@ function App() {
   })
 
   const dedupeRef = useRef<Set<string>>(new Set())
+  const autoImportRef = useRef(false)
 
   const timeExtent = useMemo(() => {
     if (!rows.length) return null
@@ -975,6 +986,12 @@ function App() {
       end: toLocalInput(timeExtent.max),
     }))
   }, [timeExtent, autoRange])
+
+  useEffect(() => {
+    if (!AUTO_IMPORT_LIST.length) return
+    handleAutoImports()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const options = useMemo(() => {
     const categories = new Set<string>()
@@ -1332,6 +1349,73 @@ function App() {
     return lines.join('\n')
   }
 
+  const parseUrlFile = (
+    file: { name: string; url: string },
+    index: number,
+    count: number
+  ) =>
+    new Promise<UploadSummary>((resolve, reject) => {
+      const collected: LogRow[] = []
+      const uploadId = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+      let added = 0
+      let skipped = 0
+      let rowsParsed = 0
+      let minTs: number | null = null
+      let maxTs: number | null = null
+
+      Papa.parse<Record<string, string>>(file.url, {
+        download: true,
+        header: true,
+        skipEmptyLines: true,
+        worker: true,
+        chunk: (results) => {
+          results.data.forEach((raw) => {
+            rowsParsed += 1
+            const parsed = parseRow(raw, uploadId)
+            if (!parsed) return
+            const key = buildDedupeKey(raw, parsed)
+            if (dedupeRef.current.has(key)) {
+              skipped += 1
+              return
+            }
+            dedupeRef.current.add(key)
+            collected.push(parsed)
+            added += 1
+            if (parsed.timestampMs !== null) {
+              minTs = minTs === null ? parsed.timestampMs : Math.min(minTs, parsed.timestampMs)
+              maxTs = maxTs === null ? parsed.timestampMs : Math.max(maxTs, parsed.timestampMs)
+            }
+          })
+          if (results.meta.cursor) {
+            setProgress({
+              fileName: file.name,
+              loaded: results.meta.cursor,
+              total: null,
+              index,
+              count,
+            })
+          }
+        },
+        complete: () => {
+          setRows((current) => [...current, ...collected])
+          const summary: UploadSummary = {
+            id: uploadId,
+            filename: file.name,
+            label: labelFromFilename(file.name),
+            rows: rowsParsed,
+            added,
+            skipped,
+            minTs,
+            maxTs,
+          }
+          resolve(summary)
+        },
+        error: (error) => {
+          reject(error)
+        },
+      })
+    })
+
   const parseFile = (file: File, index: number, count: number) =>
     new Promise<UploadSummary>((resolve, reject) => {
       const collected: LogRow[] = []
@@ -1414,8 +1498,30 @@ function App() {
     setProgress(null)
   }
 
+  const handleAutoImports = async () => {
+    if (!AUTO_IMPORT_LIST.length) return
+    if (autoImportRef.current) return
+    autoImportRef.current = true
+    setIsParsing(true)
+    setError('')
+
+    for (let i = 0; i < AUTO_IMPORT_LIST.length; i += 1) {
+      const file = AUTO_IMPORT_LIST[i]
+      try {
+        const summary = await parseUrlFile(file, i + 1, AUTO_IMPORT_LIST.length)
+        setUploads((current) => [summary, ...current])
+      } catch (err) {
+        setError(`Failed to auto-import ${file.name}: ${String(err)}`)
+      }
+    }
+
+    setIsParsing(false)
+    setProgress(null)
+  }
+
   const resetAll = () => {
     dedupeRef.current = new Set()
+    autoImportRef.current = false
     setRows([])
     setUploads([])
     setAutoRange(true)
@@ -1500,10 +1606,22 @@ function App() {
           <div className="upload-note">
             {uploads.length ? `${uploads.length} files loaded` : 'No file loaded yet.'}
           </div>
+          {AUTO_IMPORT_LIST.length ? (
+            <div className="upload-note">
+              Auto-imports enabled: {AUTO_IMPORT_LIST.length} CSV file
+              {AUTO_IMPORT_LIST.length === 1 ? '' : 's'} detected in /imports.
+            </div>
+          ) : (
+            <div className="upload-note">
+              Place CSVs in public/imports to auto-load them (restart dev server after adding).
+            </div>
+          )}
           {isParsing && progress ? (
             <div className="upload-note">
               Parsing {progress.fileName} ({progress.index}/{progress.count})…{' '}
-              {formatNumber((progress.loaded / progress.total) * 100, 1)}%
+              {progress.total
+                ? `${formatNumber((progress.loaded / progress.total) * 100, 1)}%`
+                : '…'}
             </div>
           ) : null}
           {error ? <div className="upload-note">{error}</div> : null}
