@@ -22,3 +22,5 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+# Local auto-imported CSVs
+public/imports/*.csv
